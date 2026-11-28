@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            build-essential binutils grub-pc-bin grub-common xorriso \
+            build-essential binutils grub-pc-bin grub-common mtools xorriso \
             qemu-system-x86 python3
 
       - name: Validate inference, fixtures, and reports
