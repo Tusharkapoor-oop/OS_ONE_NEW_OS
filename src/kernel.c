@@ -3,6 +3,7 @@
 #include "bench.h"
 #include "kernel.h"
 #include "llm_runtime.h"
+#include "qwen_runtime.h"
 #include "text_ai.h"
 #include "ui.h"
 
@@ -220,6 +221,9 @@ static int parse_uint32(const char *text, uint32_t *value)
     uint32_t result = 0;
     int digits = 0;
 
+    if (text == 0 || value == 0) {
+        return 0;
+    }
     while (*text == ' ') {
         ++text;
     }
@@ -279,7 +283,7 @@ static int print_llm_token(const uint8_t *bytes, size_t length,
 }
 
 static void print_text_response(ai_service_t *service, llm_runtime_t *llm,
-                                const char *prompt)
+                                const char *prompt, uint64_t cycles_per_second)
 {
     char response[AI_SERVICE_OUTPUT_CAPACITY];
     ai_generate_config_t config;
@@ -317,9 +321,20 @@ static void print_text_response(ai_service_t *service, llm_runtime_t *llm,
 
             if (llm_get_metrics(llm, &metrics) == LLM_OK) {
                 serial_printf("\n  LLM metrics: %u prompt tokens, %u generated, "
-                              "%llu cycles\n",
+                              "%llu cycles, kernel=%s\n",
                               metrics.prompt_tokens, metrics.generated_tokens,
-                              (unsigned long long)metrics.generation_cycles);
+                              (unsigned long long)metrics.generation_cycles,
+                              llm_matvec_kernel_name(llm->matvec_kernel));
+                if (cycles_per_second != 0u &&
+                    metrics.generation_cycles != 0u) {
+                    serial_printf("  LLM throughput: %llu.%02llu tok/s "
+                                  "(includes prefill)\n",
+                        (unsigned long long)(metrics.generated_tokens *
+                            cycles_per_second / metrics.generation_cycles),
+                        (unsigned long long)((metrics.generated_tokens *
+                            cycles_per_second * 100u /
+                            metrics.generation_cycles) % 100u));
+                }
             }
         }
         serial_write("\n");
@@ -373,7 +388,8 @@ static void print_shell_status(uint32_t kernel_bytes, uint32_t model_bytes,
                                uint32_t text_model_bytes,
                                uint32_t samples_bytes,
                                uint32_t sample_count,
-                               ai_kernel_id_t selected_kernel)
+                               ai_kernel_id_t selected_kernel,
+                               const llm_runtime_t *llm)
 {
     serial_write("\n  KERNEL STATUS\n");
     serial_write("  mode ................ interactive ring-0 shell\n");
@@ -387,6 +403,7 @@ static void print_shell_status(uint32_t kernel_bytes, uint32_t model_bytes,
     serial_printf("  free frames .......... %u\n", pmm_free_frames());
     serial_printf("  execution kernel ..... %s\n",
                   ai_kernel_name(selected_kernel));
+    serial_printf("  language model ....... %s\n", llm_runtime_name(llm));
     serial_write("\n");
 }
 
@@ -398,7 +415,8 @@ static void shell_run(const ai_model_t *model,
                       ai_kernel_id_t selected_kernel,
                       uint32_t kernel_bytes, uint32_t model_bytes,
                       uint32_t text_model_bytes,
-                      uint32_t samples_bytes, bench_result_t *result)
+                      uint32_t samples_bytes, uint64_t cycles_per_second,
+                       bench_result_t *result)
 {
     char line[SHELL_LINE_CAPACITY];
     uint32_t length = 0;
@@ -421,7 +439,7 @@ static void shell_run(const ai_model_t *model,
                 } else if (text_equals(line, "status")) {
                     print_shell_status(kernel_bytes, model_bytes,
                                        text_model_bytes, samples_bytes,
-                                       sample_count, selected_kernel);
+                                       sample_count, selected_kernel, llm);
                 } else if (length >= 7u &&
                            line[0] == 'p' && line[1] == 'r' &&
                            line[2] == 'e' && line[3] == 'd' &&
@@ -435,7 +453,8 @@ static void shell_run(const ai_model_t *model,
                     }
                 } else if (text_starts_with(line, "ask")) {
                     print_text_response(text_service, llm,
-                                        skip_spaces(line + 3));
+                                        skip_spaces(line + 3),
+                                        cycles_per_second);
                 } else if (text_equals(line, "run")) {
                     bench_run(model, samples, sample_count, config, result);
                     serial_printf("  benchmark complete: %u/%u correct\n",
@@ -475,6 +494,7 @@ void kernel_main(uint32_t multiboot_info)
     uint32_t text_model_bytes = 0;
     uint32_t llm_model_bytes = 0;
     uint32_t tokenizer_bytes = 0;
+    uint32_t qwen_model_bytes = 0;
     uint32_t samples_bytes = 0;
     uint32_t dashboard_bytes = 0;
     uint32_t sample_count = 0;
@@ -494,7 +514,9 @@ void kernel_main(uint32_t multiboot_info)
     int dashboard_mode;
     uint64_t llm_model_start;
     uint64_t tokenizer_start;
+    uint64_t qwen_model_start;
     int llm_present;
+    int qwen_present;
     ui_console_t console;
     int framebuffer_available;
     static uint8_t ai_arena[AI_SERVICE_ARENA_BYTES]
@@ -503,7 +525,10 @@ void kernel_main(uint32_t multiboot_info)
     ai_service_status_t ai_status;
     static uint8_t llm_arena[LLM_RUNTIME_ARENA_BYTES]
         __attribute__((aligned(64)));
-    llm_runtime_t llm_runtime;
+    static uint8_t qwen_arena[QWEN_RUNTIME_ARENA_BYTES]
+        __attribute__((aligned(64)));
+    static qwen_runtime_t qwen_runtime;
+    llm_runtime_t llm_runtime = {0};
 
     serial_init();
     print_banner();
@@ -578,13 +603,40 @@ void kernel_main(uint32_t multiboot_info)
     if (ai_status != AI_SERVICE_OK) {
         kernel_panic("text model module has an invalid format or size");
     }
+    qwen_present = find_module(multiboot_info, "qwen-model",
+                               &qwen_model_start, &qwen_model_bytes);
     llm_present = find_module(multiboot_info, "llm-model", &llm_model_start,
                               &llm_model_bytes);
-    if (find_module(multiboot_info, "tokenizer", &tokenizer_start,
-                    &tokenizer_bytes) != llm_present) {
-        kernel_panic("LLM model and tokenizer modules must be paired");
+    if (qwen_present && llm_present) {
+        kernel_panic("load either Qwen or TinyStories, not both");
     }
-    if (llm_present) {
+    if (qwen_present) {
+        if (find_module(multiboot_info, "tokenizer", &tokenizer_start,
+                        &tokenizer_bytes)) {
+            kernel_panic("Qwen GGUF already contains its tokenizer");
+        }
+        if (qwen_runtime_init(&qwen_runtime,
+                (const void *)(uintptr_t)qwen_model_start, qwen_model_bytes,
+                qwen_arena, sizeof(qwen_arena)) != LLM_OK) {
+            kernel_panic("Qwen GGUF model or tokenizer is invalid");
+        }
+        llm_model_bytes = qwen_model_bytes;
+        llm_runtime.qwen_backend = &qwen_runtime;
+        llm_runtime.arena = qwen_arena;
+        llm_runtime.arena_capacity = sizeof(qwen_arena);
+        llm_runtime.matvec_kernel = LLM_MATVEC_SCALAR;
+        if (qwen_get_metrics(&qwen_runtime, &llm_runtime.metrics) != LLM_OK) {
+            kernel_panic("Qwen runtime metrics are unavailable");
+        }
+        serial_printf("        Qwen GGUF .......... %u B\n", qwen_model_bytes);
+        serial_printf("        Qwen validation .... %llu cycles | arena %u B\n",
+                      (unsigned long long)llm_runtime.metrics.validation_cycles,
+                      (uint32_t)llm_runtime.metrics.arena_used);
+        llm_present = 1;
+    } else if (find_module(multiboot_info, "tokenizer", &tokenizer_start,
+                           &tokenizer_bytes) != llm_present) {
+        kernel_panic("LLM model and tokenizer modules must be paired");
+    } else if (llm_present) {
         llm_status_t llm_status = llm_runtime_init(
             &llm_runtime, llm_arena, sizeof(llm_arena),
             (const void *)(uintptr_t)llm_model_start, llm_model_bytes,
@@ -640,6 +692,17 @@ void kernel_main(uint32_t multiboot_info)
     serial_printf("        avx=%d avx2=%d fma=%d avx_state=%d\n",
                   caps.has_avx, caps.has_avx2, caps.has_fma,
                   caps.avx_state_ready);
+    if (llm_present && !qwen_present && caps.has_avx2 && caps.has_fma &&
+        caps.avx_state_ready) {
+        if (llm_set_matvec_kernel(&llm_runtime, LLM_MATVEC_AVX2_FMA) !=
+            LLM_OK) {
+            kernel_panic("LLM SIMD dispatch initialization failed");
+        }
+    }
+    serial_printf("        LLM matvec ......... %s\n",
+                  llm_present ?
+                  llm_matvec_kernel_name(llm_runtime.matvec_kernel) :
+                  "not loaded");
 
     serial_write("\n");
     serial_rule();
@@ -724,7 +787,7 @@ void kernel_main(uint32_t multiboot_info)
         shell_run(model, &text_service, llm_present ? &llm_runtime : 0,
                   samples, sample_count, &config,
                   selected_kernel, kernel_bytes, model_bytes, text_model_bytes,
-                  samples_bytes, &result);
+                  samples_bytes, cycles_per_second, &result);
     }
     qemu_debug_exit(0);
     for (;;) {

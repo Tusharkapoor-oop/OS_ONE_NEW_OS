@@ -59,15 +59,16 @@ int ai_samples_valid(const void *buffer, size_t bytes, uint32_t *count);
  * there and FMA on silicon, and records the evidence either way.
  *
  * Kernels live in separate translation units (src/kernels_scalar.c,
- * src/kernels_avx2.c, src/kernels_fma.c), each compiled with its own ISA
- * flags, so the portable kernel never contains a YMM instruction and stays
- * safe on hardware without an enabled AVX state.
+ * src/kernels_avx2.c, src/kernels_fma.c, src/kernels_q8.c), each compiled with
+ * its own ISA flags, so the portable kernel never contains a YMM instruction
+ * and stays safe on hardware without an enabled AVX state.
  */
 
 typedef enum {
     AI_KERNEL_SCALAR = 0,   /* tuned portable C, four-accumulator unroll     */
     AI_KERNEL_AVX2,         /* 256-bit loads/mults, separate add            */
     AI_KERNEL_FMA,          /* 256-bit fused multiply-add                   */
+    AI_KERNEL_Q8,           /* INT8 Q8_0 weights (per-32 block), FP32 activations */
     AI_KERNEL_COUNT
 } ai_kernel_id_t;
 
@@ -107,10 +108,23 @@ uint32_t ai_output_diff(const float reference[AI_OUTPUTS],
                         const float candidate[AI_OUTPUTS]);
 
 /* Correctness gate for a non-scalar kernel: it must reproduce the scalar
- * reference within this scaled bound on the calibration input. The bound is
- * generous (reordered float32 sums on 784-element dot products), and the
- * probe measured an observed disagreement of ~15 units at this scale. */
+ * reference within this scaled bound on the calibration input AND predict the
+ * same class. The magnitude bound is generous (reordered float32 sums on
+ * 784-element dot products), and the probe measured an observed disagreement
+ * of ~15 units at this scale. */
 #define AI_KERNEL_GATE_DIFF 500u
+
+/* INT8 Q8_0 weights are inherently lossier than float32 reordering, so they
+ * use a dedicated gate: a candidate passes only when its worst scaled logit
+ * delta is within this bound AND it predicts the same class as the scalar
+ * reference on the calibration input. Measured on the trained 491/500 model
+ * with the exact integer/mixed code path (tools/q8_confirm.py): worst scaled
+ * logit diff 69,403 over all 500 frozen samples; 32,411 on the dispatch
+ * calibration input; 0/500 argmax disagreements. 200,000 gives ~3x magnitude
+ * headroom; the argmax requirement independently rejects any prediction
+ * change regardless of magnitude. */
+#define AI_Q8_BLOCK 32u
+#define AI_KERNEL_Q8_GATE_DIFF 200000u
 
 typedef uint64_t ai_cycles_fn(void);
 
@@ -164,5 +178,11 @@ void ai_forward_avx2(const ai_model_t *model, const float input[AI_INPUTS],
                       float output[AI_OUTPUTS]);
 void ai_forward_fma(const ai_model_t *model, const float input[AI_INPUTS],
                      float output[AI_OUTPUTS]);
+/* INT8 Q8_0 weight kernel: portable C (no ISA flags), always eligible. */
+void ai_forward_q8(const ai_model_t *model, const float input[AI_INPUTS],
+                    float output[AI_OUTPUTS]);
+/* Force the Q8 weight cache to be rebuilt on the next inference. Only needed
+ * if a model is ever mutated in place (the current model is immutable). */
+void ai_q8_invalidate(void);
 
 #endif

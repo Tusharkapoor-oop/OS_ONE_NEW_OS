@@ -287,7 +287,7 @@ static void usage(const char *program)
 {
     fprintf(stderr,
             "usage: %s <model.bin> <samples.bin> [--passes N] [--json PATH]\n"
-            "                     [--kernel scalar|avx2|fma] [--csv PATH]\n",
+            "                     [--kernel scalar|avx2|fma|q8] [--csv PATH]\n",
             program);
 }
 
@@ -306,6 +306,10 @@ static int parse_kernel(const char *name, ai_kernel_id_t *kernel)
     }
     if (strcmp(name, "fma") == 0) {
         *kernel = AI_KERNEL_FMA;
+        return 1;
+    }
+    if (strcmp(name, "q8") == 0) {
+        *kernel = AI_KERNEL_Q8;
         return 1;
     }
     return 0;
@@ -382,7 +386,7 @@ int main(int argc, char **argv)
                    i + 1u < (uint32_t)argc) {
             if (!parse_kernel(argv[++i], &forced_kernel)) {
                 fprintf(stderr,
-                        "error: --kernel must be scalar, avx2, or fma\n");
+                        "error: --kernel must be scalar, avx2, fma, or q8\n");
                 return 2;
             }
             forced = 1;
@@ -675,7 +679,12 @@ int main(int argc, char **argv)
         fprintf(json, "}\n");
         fprintf(json, "  },\n");
         fprintf(json, "  \"caps\": {\n");
-        fprintf(json, "    \"brand\": \"%s\",\n", caps.brand);
+        {
+            char escaped_brand[256];
+
+            json_escape(caps.brand, escaped_brand, sizeof(escaped_brand));
+            fprintf(json, "    \"brand\": \"%s\",\n", escaped_brand);
+        }
         fprintf(json, "    \"avx\": %d,\n", caps.has_avx);
         fprintf(json, "    \"avx2\": %d,\n", caps.has_avx2);
         fprintf(json, "    \"fma\": %d,\n", caps.has_fma);
@@ -760,11 +769,12 @@ int main(int argc, char **argv)
                          "min_ns,p50_ns,p90_ns,p99_ns,max_ns,mean_ns,"
                          "throughput_per_second,boot_to_inference_ns,"
                          "dispatch_cycles_scalar,dispatch_cycles_avx2,"
-                         "dispatch_cycles_fma,cpuid_avx2,cpuid_fma,"
+                         "dispatch_cycles_fma,dispatch_cycles_q8,"
+                         "cpuid_avx2,cpuid_fma,"
                          "cpuid_avx_state,measured_at\n");
         }
         fprintf(csv, "linux-host,%s,%d,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,"
-                    "%llu,%llu,%llu,%llu,%llu,%llu,%d,%d,%d,%s\n",
+                    "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%d,%d,%d,%s\n",
                 kernel_label, forced, passes, sample_count, correct,
                 (unsigned long long)min_ns, (unsigned long long)p50_ns,
                 (unsigned long long)p90_ns, (unsigned long long)p99_ns,
@@ -774,6 +784,7 @@ int main(int argc, char **argv)
                 (unsigned long long)dispatch.cycles[AI_KERNEL_SCALAR],
                 (unsigned long long)dispatch.cycles[AI_KERNEL_AVX2],
                 (unsigned long long)dispatch.cycles[AI_KERNEL_FMA],
+                (unsigned long long)dispatch.cycles[AI_KERNEL_Q8],
                 caps.has_avx2, caps.has_fma, caps.avx_state_ready,
                 measured_at);
         if (fclose(csv) != 0) {

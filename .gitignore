@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 /models/*.bin
 /models/*.json
+/models/*.gguf

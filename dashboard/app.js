@@ -342,7 +342,7 @@
 
   function renderDispatchTable(table, record, cyclesPerSecond) {
     var body = table.querySelector('tbody');
-    var order = ['scalar', 'avx2', 'fma'];
+    var order = ['scalar', 'avx2', 'fma', 'q8'];
     var measured = record && record.measured || {};
     var rows = [];
 

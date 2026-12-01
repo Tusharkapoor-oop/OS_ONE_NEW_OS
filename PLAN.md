@@ -1,5 +1,12 @@
 # Bare-Metal AI Unikernel OS Plan
 
+> **Current status:** this original plan has been implemented and extended. The
+> kernel now has **four** inference kernels (scalar/AVX2/FMA plus INT8 Q8_0 weight
+> kernel `q8`), real trained MNIST artifacts (491/500 = 98.20%) are the default,
+> and `make smoke` / `make selftest` exist. See `README.md` and
+> `docs/Q8_AND_SECURITY.md` for verified current facts; references below to
+> "three kernels" or "future quantization" are historical.
+
 ## Mission
 
 Build a bare-metal x86_64 AI operating system that runs a local language model

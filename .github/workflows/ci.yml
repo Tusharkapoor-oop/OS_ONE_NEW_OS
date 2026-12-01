@@ -30,6 +30,9 @@ jobs:
       - name: Validate inference, fixtures, and reports
         run: make test
 
+      - name: Exercise the interactive kernel shell
+        run: make smoke
+
       - name: Build, boot, benchmark, and generate report
         run: make bench
 
@@ -51,6 +54,8 @@ jobs:
             build/host.json
             build/host.log
             build/unikernel.log
+            build/shell-smoke.log
+            build/shell-edge.log
             build/dispatch.csv
             dashboard/data/results.json
             dashboard/data/results.js

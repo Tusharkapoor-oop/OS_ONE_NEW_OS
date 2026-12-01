@@ -36,6 +36,9 @@ void serial_init(void)
 
 void serial_write(const char *text)
 {
+    if (text == 0) {
+        return;
+    }
     while (*text != '\0') {
         if (*text == '\n') {
             serial_putc('\r');

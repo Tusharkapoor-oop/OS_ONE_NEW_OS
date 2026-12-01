@@ -221,7 +221,7 @@ def dispatch_view(raw: dict) -> dict:
         "avx_state": int(caps.get("avx_state",
                                    raw.get("cpuid_avx_state", 0)) or 0),
     }
-    kernels = ("scalar", "avx2", "fma")
+    kernels = ("scalar", "avx2", "fma", "q8")
     measured = {}
     for index, name in enumerate(kernels):
         cycles = raw.get(f"dispatch_cycles_{name}")
@@ -243,8 +243,10 @@ def dispatch_view(raw: dict) -> dict:
 
 AI_GATE_NOTE = (
     "A SIMD kernel may only be selected after reproducing the scalar "
-    "reference within 500e-6 on the calibration input; banned kernels are "
-    "reported and never used."
+    "reference within 500e-6 on the calibration input; the INT8 Q8_0 "
+    "weight kernel uses a dedicated 200000-unit (0.2 logit) gate because "
+    "quantisation is inherently lossier. Banned kernels are reported and "
+    "never used."
 )
 
 

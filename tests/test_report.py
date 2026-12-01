@@ -199,11 +199,11 @@ class BenchmarkReportTests(unittest.TestCase):
             "kernel": "fma",
             "dispatch": {
                 "selected": "fma",
-                "eligible_mask": 7,
-                "measured_mask": 7,
+                "eligible_mask": 9,
+                "measured_mask": 9,
                 "banned_mask": 0,
-                "cycles": {"scalar": 100, "avx2": 90, "fma": 80},
-                "diff": {"avx2": 2, "fma": 1},
+                "cycles": {"scalar": 100, "avx2": 90, "fma": 80, "q8": 95},
+                "diff": {"avx2": 2, "fma": 1, "q8": 3},
             },
             "caps": {
                 "brand": "Host CPU",
@@ -215,9 +215,10 @@ class BenchmarkReportTests(unittest.TestCase):
         })
         self.assertEqual(view["selected"], "fma")
         self.assertEqual(view["measured"]["fma"]["cycles"], 80)
+        self.assertEqual(view["measured"]["q8"]["cycles"], 95)
         self.assertEqual(view["measured"]["avx2"]["diff"], 2)
         self.assertEqual(view["caps"]["brand"], "Host CPU")
-        self.assertEqual(view["eligible_mask"], 7)
+        self.assertEqual(view["eligible_mask"], 9)
 
 
 if __name__ == "__main__":

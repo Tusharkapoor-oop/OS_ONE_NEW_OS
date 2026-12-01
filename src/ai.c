@@ -49,6 +49,8 @@ const char *ai_kernel_name(ai_kernel_id_t kernel)
         return "avx2";
     case AI_KERNEL_FMA:
         return "fma";
+    case AI_KERNEL_Q8:
+        return "q8";
     default:
         return "unknown";
     }
@@ -58,15 +60,33 @@ const char *ai_kernel_name(ai_kernel_id_t kernel)
 
 int ai_model_valid(const ai_model_t *model, size_t bytes)
 {
+    uint32_t i;
+
     if (model == 0 || bytes < sizeof(ai_model_t)) {
         return 0;
     }
 
-    return model->magic == AI_MAGIC &&
-           model->version == AI_VERSION &&
-           model->inputs == AI_INPUTS &&
-           model->hidden == AI_HIDDEN &&
-           model->outputs == AI_OUTPUTS;
+    if (model->magic != AI_MAGIC ||
+        model->version != AI_VERSION ||
+        model->inputs != AI_INPUTS ||
+        model->hidden != AI_HIDDEN ||
+        model->outputs != AI_OUTPUTS) {
+        return 0;
+    }
+
+    /* Reject non-finite weights/biases. A NaN weight would poison the scalar
+     * reference, making every candidate banned and yielding NaN logits that
+     * ai_argmax silently maps to class 0. Validation runs once at load, never
+     * in the hot inference path, so a full finite sweep is affordable. */
+    for (i = 0; i < AI_HIDDEN * AI_INPUTS + AI_HIDDEN +
+                AI_OUTPUTS * AI_HIDDEN + AI_OUTPUTS; ++i) {
+        float value = ((const float *)&model->w1[0])[i];
+
+        if (value != value || value > 1e30f || value < -1e30f) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int ai_samples_valid(const void *buffer, size_t bytes, uint32_t *count)
@@ -134,11 +154,21 @@ uint32_t ai_output_diff(const float reference[AI_OUTPUTS],
     for (i = 0; i < AI_OUTPUTS; ++i) {
         float delta = absf(reference[i] - candidate[i]);
 
+        if (delta != delta) {
+            /* Non-finite output: fail the gate, never convert NaN to 0. */
+            return UINT32_MAX;
+        }
         if (delta > worst) {
             worst = delta;
         }
     }
-    /* Small magnitudes keep this conversion inside cvttss2si range. */
+    /* Saturate before the cast. Converting a float >= 2^32 to uint32 is
+     * undefined behaviour in C; an unchecked cast could wrap a huge
+     * disagreement into a small number and BYPASS the correctness gate.
+     * Clamp to UINT32_MAX so any out-of-range candidate is always banned. */
+    if (worst >= (float)UINT32_MAX / (float)AI_DIFF_SCALE) {
+        return UINT32_MAX;
+    }
     return (uint32_t)(worst * (float)AI_DIFF_SCALE);
 }
 
@@ -169,6 +199,9 @@ void ai_infer_kernel(const ai_model_t *model, const float input[AI_INPUTS],
         return;
     case AI_KERNEL_FMA:
         ai_forward_fma(model, input, output);
+        return;
+    case AI_KERNEL_Q8:
+        ai_forward_q8(model, input, output);
         return;
     default:
         /* Unreachable without memory corruption; play safe, not fast. */
@@ -202,6 +235,11 @@ int ai_kernel_eligible(ai_kernel_id_t kernel, const ai_caps_t *caps)
     switch (kernel) {
     case AI_KERNEL_SCALAR:
         return 1;
+    /* Q8 is portable C with no ISA requirements and no model-format change;
+     * it is always eligible, just like scalar. Accuracy is still gated by a
+     * dedicated diff bound before it may be selected. */
+    case AI_KERNEL_Q8:
+        return 1;
     case AI_KERNEL_AVX2:
         return caps != 0 && caps->avx_state_ready && caps->has_avx2;
     case AI_KERNEL_FMA:
@@ -220,6 +258,9 @@ uint64_t ai_time_kernel(const ai_model_t *model, const float input[AI_INPUTS],
     uint32_t trial;
     uint32_t i;
 
+    if (cycles_fn == 0) {
+        return UINT64_MAX;
+    }
     for (i = 0; i < DISPATCH_WARMUP; ++i) {
         ai_infer_kernel(model, input, output, kernel);
     }
@@ -292,9 +333,24 @@ ai_kernel_id_t ai_dispatch(const ai_model_t *model,
         record->eligible_mask |= 1u << kernel;
         ai_infer_kernel(model, input, candidate, (ai_kernel_id_t)kernel);
         record->diff[kernel] = ai_output_diff(reference, candidate);
-        if (record->diff[kernel] > AI_KERNEL_GATE_DIFF) {
-            record->banned_mask |= 1u << kernel;
-            continue;
+        /* Quantisation is lossier than float32 reordering, so the Q8 kernel
+         * has its own measured gate. All other candidates use the float gate. */
+        {
+            uint32_t gate = (kernel == AI_KERNEL_Q8)
+                                ? AI_KERNEL_Q8_GATE_DIFF
+                                : AI_KERNEL_GATE_DIFF;
+
+            /* The documented contract is stronger than a pure magnitude bound:
+             * a candidate must never change the predicted class on the
+             * calibration input, no matter how small its logit delta is. A
+             * single flipped argmax bans the kernel even when diff <= gate.
+             * ai_output_diff returns UINT32_MAX for non-finite candidates, so
+             * the short-circuit keeps argmax off any NaN output. */
+            if (record->diff[kernel] > gate ||
+                ai_argmax(reference) != ai_argmax(candidate)) {
+                record->banned_mask |= 1u << kernel;
+                continue;
+            }
         }
         record->cycles[kernel] =
             ai_time_kernel(model, input, timing_scratch,

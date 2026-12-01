@@ -1,4 +1,5 @@
 #include "llm_runtime.h"
+#include "qwen_runtime.h"
 
 #define LLM_EPSILON 0.000001f
 #define LLM_PI 3.14159265358979323846f
@@ -27,6 +28,9 @@ typedef struct {
     uint32_t records_bytes;
     uint32_t checksum;
 } llm_tokenizer_header_t;
+
+static void llm_forward(llm_runtime_t *runtime, uint32_t token,
+                        uint32_t position);
 
 static uint64_t llm_read_tsc(void)
 {
@@ -148,8 +152,9 @@ static void llm_zero(float *values, uint32_t count)
     }
 }
 
-static void llm_matvec(float *output, const float *weights, const float *input,
-                       uint32_t rows, uint32_t columns)
+static void llm_matvec_scalar(float *output, const float *weights,
+                              const float *input, uint32_t rows,
+                              uint32_t columns)
 {
     uint32_t row;
     uint32_t column;
@@ -162,6 +167,17 @@ static void llm_matvec(float *output, const float *weights, const float *input,
         }
         output[row] = sum;
     }
+}
+
+static void llm_matvec(llm_runtime_t *runtime, float *output,
+                       const float *weights, const float *input,
+                       uint32_t rows, uint32_t columns)
+{
+    if (runtime->matvec_kernel == LLM_MATVEC_AVX2_FMA) {
+        llm_matvec_avx2(output, weights, input, rows, columns);
+        return;
+    }
+    llm_matvec_scalar(output, weights, input, rows, columns);
 }
 
 static void llm_rmsnorm(float *output, const float *input, const float *weight,
@@ -275,9 +291,10 @@ static llm_status_t llm_attach_model(llm_model_t *model, const void *buffer,
     model->heads = header->heads;
     model->kv_heads = header->kv_heads;
     model->vocab_size = header->vocab_size;
-    model->context_length = header->seq_flags & 0xFFFFu;
-    if (model->context_length > LLM_CONTEXT_LIMIT) {
-        model->context_length = LLM_CONTEXT_LIMIT;
+    model->context_length = source_context;
+    if (model->context_length > LLM_CONTEXT_LIMIT || head_size < 2u ||
+        (head_size & 1u) != 0u) {
+        return LLM_ERR_MODEL_UNSUPPORTED;
     }
     model->shared_classifier = flags & 1u;
     model->kv_dim = kv_dim;
@@ -396,17 +413,25 @@ static void *llm_reserve(llm_runtime_t *runtime, size_t bytes)
     return runtime->arena + start;
 }
 
-static uint32_t llm_tokenize(const llm_runtime_t *runtime, const char *prompt,
-                             size_t bytes, uint32_t *tokens)
+llm_status_t llm_tokenize(const llm_runtime_t *runtime, const char *prompt,
+                           size_t bytes, uint32_t *tokens, uint32_t capacity,
+                           uint32_t *count)
 {
-    uint32_t count = 0;
+    uint32_t used = 0;
     size_t offset = 0;
 
-    while (offset < bytes && count < LLM_CONTEXT_LIMIT) {
+    if (runtime == 0 || prompt == 0 || tokens == 0 || count == 0) {
+        return LLM_ERR_ARGUMENT;
+    }
+    *count = 0;
+    while (offset < bytes) {
         uint32_t best = 0;
         uint32_t best_length = 0;
         uint32_t token;
 
+        if (used >= capacity) {
+            return LLM_ERR_PROMPT_TOO_LONG;
+        }
         for (token = 0; token < runtime->tokenizer.vocab_size; ++token) {
             uint32_t length = runtime->tokenizer.token_lengths[token];
             uint32_t index;
@@ -427,10 +452,24 @@ static uint32_t llm_tokenize(const llm_runtime_t *runtime, const char *prompt,
             best = 0u;
             best_length = 1u;
         }
-        tokens[count++] = best;
+        tokens[used++] = best;
         offset += best_length;
     }
-    return count;
+    *count = used;
+    return LLM_OK;
+}
+
+llm_status_t llm_step(llm_runtime_t *runtime, uint32_t token, uint32_t position)
+{
+    if (runtime == 0 || runtime->arena == 0) {
+        return LLM_ERR_NOT_INITIALIZED;
+    }
+    if (token >= runtime->model.vocab_size ||
+        position >= runtime->model.context_length) {
+        return LLM_ERR_ARGUMENT;
+    }
+    llm_forward(runtime, token, position);
+    return LLM_OK;
 }
 
 static void llm_forward(llm_runtime_t *runtime, uint32_t token,
@@ -471,9 +510,9 @@ static void llm_forward(llm_runtime_t *runtime, uint32_t token,
         uint32_t head;
 
         llm_rmsnorm(runtime->norm, runtime->x, rms_att, model->dim);
-        llm_matvec(runtime->q, wq, runtime->norm, model->dim, model->dim);
-        llm_matvec(keys, wk, runtime->norm, model->kv_dim, model->dim);
-        llm_matvec(values, wv, runtime->norm, model->kv_dim, model->dim);
+        llm_matvec(runtime, runtime->q, wq, runtime->norm, model->dim, model->dim);
+        llm_matvec(runtime, keys, wk, runtime->norm, model->kv_dim, model->dim);
+        llm_matvec(runtime, values, wv, runtime->norm, model->kv_dim, model->dim);
         for (head = 0; head < model->heads; ++head) {
             llm_rope(runtime->q + head * head_size, head_size, position,
                      head_size);
@@ -526,14 +565,14 @@ static void llm_forward(llm_runtime_t *runtime, uint32_t token,
                 }
             }
         }
-        llm_matvec(runtime->norm, wo, runtime->next, model->dim, model->dim);
+        llm_matvec(runtime, runtime->norm, wo, runtime->next, model->dim, model->dim);
         for (uint32_t index = 0; index < model->dim; ++index) {
             runtime->x[index] += runtime->norm[index];
         }
         llm_rmsnorm(runtime->norm, runtime->x, rms_ffn, model->dim);
-        llm_matvec(runtime->ffn_hidden, w1, runtime->norm,
+        llm_matvec(runtime, runtime->ffn_hidden, w1, runtime->norm,
                    model->hidden_dim, model->dim);
-        llm_matvec(runtime->ffn_gate, w3, runtime->norm,
+        llm_matvec(runtime, runtime->ffn_gate, w3, runtime->norm,
                    model->hidden_dim, model->dim);
         for (uint32_t index = 0; index < model->hidden_dim; ++index) {
             float gate = runtime->ffn_hidden[index];
@@ -541,18 +580,18 @@ static void llm_forward(llm_runtime_t *runtime, uint32_t token,
             runtime->ffn_hidden[index] =
                 gate / (1.0f + llm_exp(-gate)) * runtime->ffn_gate[index];
         }
-        llm_matvec(runtime->norm, w2, runtime->ffn_hidden,
+        llm_matvec(runtime, runtime->norm, w2, runtime->ffn_hidden,
                    model->dim, model->hidden_dim);
         for (uint32_t index = 0; index < model->dim; ++index) {
             runtime->x[index] += runtime->norm[index];
         }
     }
     llm_rmsnorm(runtime->norm, runtime->x, model->rms_final, model->dim);
-    llm_matvec(runtime->logits, model->classifier, runtime->norm,
+    llm_matvec(runtime, runtime->logits, model->classifier, runtime->norm,
                model->vocab_size, model->dim);
 }
 
-static uint32_t llm_argmax(const float *values, uint32_t count)
+uint32_t llm_argmax(const float *values, uint32_t count)
 {
     uint32_t best = 0;
     float score = -3.402823466e+38f;
@@ -579,6 +618,7 @@ llm_status_t llm_runtime_init(llm_runtime_t *runtime, void *arena,
     if (runtime == 0) {
         return LLM_ERR_ARGUMENT;
     }
+    runtime->qwen_backend = 0;
     if (arena == 0) {
         return LLM_ERR_ARENA_NULL;
     }
@@ -640,6 +680,17 @@ llm_status_t llm_runtime_init(llm_runtime_t *runtime, void *arena,
         runtime->key_cache == 0 || runtime->value_cache == 0) {
         return LLM_ERR_ARENA_EXHAUSTED;
     }
+    runtime->cancel_requested = 0u;
+    runtime->matvec_kernel = LLM_MATVEC_SCALAR;
+    runtime->matvec_ready = 0u;
+    runtime->matvec_calls = 0u;
+    runtime->matvec_ticks = 0u;
+    runtime->matvec_eligible_mask = 0u;
+    runtime->matvec_validated_mask = 0u;
+    runtime->matvec_measured_mask = 0u;
+    runtime->matvec_banned_mask = 0u;
+    runtime->matvec_ticks_by_kernel[0] = 0u;
+    runtime->matvec_ticks_by_kernel[1] = 0u;
     runtime->metrics = (llm_metrics_t){0};
     runtime->metrics.arena_capacity = arena_bytes;
     runtime->metrics.arena_used = runtime->arena_used;
@@ -658,9 +709,21 @@ llm_status_t llm_generate(llm_runtime_t *runtime, const char *prompt,
     uint32_t prompt_tokens;
     uint32_t position;
     uint32_t generated;
+    llm_status_t status;
 
     if (runtime == 0 || prompt == 0 || callback == 0) {
         return LLM_ERR_ARGUMENT;
+    }
+    if (runtime->qwen_backend != 0) {
+        llm_status_t qwen_status = qwen_generate(
+            runtime->qwen_backend, prompt, prompt_bytes, max_tokens,
+            callback, context);
+
+        if (qwen_get_metrics(runtime->qwen_backend, &runtime->metrics) !=
+            LLM_OK) {
+            return LLM_ERR_NOT_INITIALIZED;
+        }
+        return qwen_status;
     }
     if (runtime->arena == 0) {
         return LLM_ERR_NOT_INITIALIZED;
@@ -672,8 +735,11 @@ llm_status_t llm_generate(llm_runtime_t *runtime, const char *prompt,
     }
     start = llm_read_tsc();
     tokenization_start = start;
-    prompt_tokens = llm_tokenize(runtime, prompt, prompt_bytes,
-                                 runtime->token_ids);
+    status = llm_tokenize(runtime, prompt, prompt_bytes, runtime->token_ids,
+                          LLM_CONTEXT_LIMIT, &prompt_tokens);
+    if (status != LLM_OK) {
+        return status;
+    }
     runtime->metrics.tokenization_cycles =
         llm_read_tsc() - tokenization_start;
     runtime->metrics.prompt_tokens = prompt_tokens;
@@ -681,9 +747,18 @@ llm_status_t llm_generate(llm_runtime_t *runtime, const char *prompt,
         runtime->token_ids[0] = 0u;
         prompt_tokens = 1u;
     }
+    if (prompt_tokens > runtime->model.context_length) {
+        return LLM_ERR_CONTEXT_LIMIT;
+    }
     for (position = 0; position < prompt_tokens; ++position) {
         uint64_t prefill_start = llm_read_tsc();
 
+        if (runtime->cancel_requested) {
+            runtime->metrics.stop_reason = LLM_STOP_CANCELLED;
+            runtime->metrics.context_position = position;
+            runtime->metrics.generated_tokens = 0u;
+            return LLM_OK;
+        }
         llm_forward(runtime, runtime->token_ids[position], position);
         runtime->metrics.prefill_cycles += llm_read_tsc() - prefill_start;
     }
@@ -695,16 +770,28 @@ llm_status_t llm_generate(llm_runtime_t *runtime, const char *prompt,
         const uint8_t *bytes = runtime->tokenizer.token_data[token];
         size_t length = runtime->tokenizer.token_lengths[token];
 
+        if (runtime->cancel_requested) {
+            runtime->metrics.stop_reason = LLM_STOP_CANCELLED;
+            runtime->metrics.context_position = position;
+            runtime->metrics.generated_tokens = generated;
+            return LLM_OK;
+        }
         if (callback(bytes, length, generated, context) != 0) {
+            runtime->metrics.stop_reason = LLM_STOP_ERROR;
+            runtime->metrics.generated_tokens = generated;
             return LLM_ERR_CALLBACK;
         }
         ++generated;
         runtime->metrics.last_token_cycles = llm_read_tsc() - token_start;
-        if (generated < max_tokens && position < runtime->model.context_length) {
+        if (generated < max_tokens &&
+            position + 1u < runtime->model.context_length) {
             llm_forward(runtime, token, position);
             ++position;
         }
     }
+    runtime->metrics.stop_reason = generated < max_tokens ?
+        LLM_STOP_CONTEXT : LLM_STOP_LIMIT;
+    runtime->metrics.context_position = position;
     runtime->metrics.generated_tokens = generated;
     runtime->metrics.generation_cycles = llm_read_tsc() - start;
     runtime->metrics.arena_used = runtime->arena_used;
@@ -717,6 +804,9 @@ llm_status_t llm_get_metrics(const llm_runtime_t *runtime,
 {
     if (runtime == 0 || metrics == 0) {
         return LLM_ERR_ARGUMENT;
+    }
+    if (runtime->qwen_backend != 0) {
+        return qwen_get_metrics(runtime->qwen_backend, metrics);
     }
     if (runtime->arena == 0) {
         return LLM_ERR_NOT_INITIALIZED;
@@ -758,7 +848,126 @@ const char *llm_status_string(llm_status_t status)
         return "token callback failed";
     case LLM_ERR_NOT_INITIALIZED:
         return "runtime not initialized";
+    case LLM_ERR_PROMPT_ENCODING:
+        return "prompt encoding is invalid";
+    case LLM_ERR_CONTEXT_LIMIT:
+        return "prompt exceeds the model context";
+    case LLM_ERR_MODEL_UNSUPPORTED:
+        return "model configuration is unsupported";
     default:
         return "unknown runtime error";
     }
+}
+
+const char *llm_stop_reason_string(llm_stop_reason_t reason)
+{
+    switch (reason) {
+    case LLM_STOP_LIMIT:
+        return "token limit";
+    case LLM_STOP_EOS:
+        return "end of sequence";
+    case LLM_STOP_CONTEXT:
+        return "context exhausted";
+    case LLM_STOP_CANCELLED:
+        return "cancelled";
+    case LLM_STOP_ERROR:
+        return "error";
+    default:
+        return "unknown stop reason";
+    }
+}
+
+void llm_request_cancel(llm_runtime_t *runtime)
+{
+    if (runtime != 0) {
+        if (runtime->qwen_backend != 0) {
+            qwen_request_cancel(runtime->qwen_backend);
+        } else {
+            runtime->cancel_requested = 1u;
+        }
+    }
+}
+
+const char *llm_matvec_kernel_name(llm_matvec_kernel_t kernel)
+{
+    switch (kernel) {
+    case LLM_MATVEC_SCALAR:
+        return "scalar";
+    case LLM_MATVEC_AVX2_FMA:
+        return "avx2+fma";
+    default:
+        return "unknown";
+    }
+}
+
+/* CPUID leaf 7, EBX bit 5 = AVX2; leaf 1, ECX bit 12 = FMA. The caller must
+ * still have enabled the OS AVX state (CR4.OSXSAVE / XCR0) before this path is
+ * safe; that is done by the kernel CPUID stage. On the host the compiler's
+ * AVX2 TU is only reachable through this function. */
+static int llm_cpu_has_avx2_fma(void)
+{
+    uint32_t eax;
+    uint32_t ebx;
+    uint32_t ecx;
+    uint32_t edx;
+
+    __asm__ volatile ("cpuid"
+                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                      : "a"(0u));
+    if (eax < 7u) {
+        return 0;
+    }
+    __asm__ volatile ("cpuid"
+                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                      : "a"(1u));
+    if ((ecx & (1u << 12)) == 0u) {
+        return 0;
+    }
+    __asm__ volatile ("cpuid"
+                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                      : "a"(7u), "c"(0u));
+    if ((ebx & (1u << 5)) == 0u) {
+        return 0;
+    }
+    return 1;
+}
+
+llm_status_t llm_set_matvec_kernel(llm_runtime_t *runtime,
+                                   llm_matvec_kernel_t kernel)
+{
+    if (runtime == 0) {
+        return LLM_ERR_ARGUMENT;
+    }
+    if (runtime->qwen_backend != 0) {
+        if (kernel == LLM_MATVEC_SCALAR) {
+            runtime->matvec_kernel = LLM_MATVEC_SCALAR;
+            return LLM_OK;
+        }
+        return LLM_ERR_MODEL_UNSUPPORTED;
+    }
+    if (runtime->arena == 0) {
+        return LLM_ERR_NOT_INITIALIZED;
+    }
+    switch (kernel) {
+    case LLM_MATVEC_SCALAR:
+        runtime->matvec_kernel = LLM_MATVEC_SCALAR;
+        return LLM_OK;
+    case LLM_MATVEC_AVX2_FMA:
+        if (!llm_cpu_has_avx2_fma()) {
+            return LLM_ERR_MODEL_UNSUPPORTED;
+        }
+        runtime->matvec_kernel = LLM_MATVEC_AVX2_FMA;
+        return LLM_OK;
+    default:
+        return LLM_ERR_ARGUMENT;
+    }
+}
+
+const char *llm_runtime_name(const llm_runtime_t *runtime)
+{
+    if (runtime == 0) {
+        return "no model";
+    }
+    return runtime->qwen_backend != 0 ?
+        "Qwen2.5 0.5B Instruct" : "TinyStories Transformer";
 }

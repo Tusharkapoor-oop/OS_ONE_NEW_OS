@@ -1,5 +1,10 @@
 # Lab guide
 
+> **Current status:** the default kernel set is **four** kernels
+> (`scalar`/`avx2`/`fma`/`q8`); under the default QEMU CPU, scalar **and q8**
+> are eligible (mask `0x9`), because Q8 is portable C with no ISA requirement
+> and passes its dedicated gate. Under `-cpu max` all four are measured.
+
 ## Boot and inspect
 
 ```powershell
@@ -66,7 +71,8 @@ copied from a captured run, never typed by hand.
 
 ## Suggested experiments
 
-1. Change `BENCH_PASSES` in `include/bench.h`, rerun `make bench`, and compare
+1. Change `BENCH_PASSES` in `src/kernel.c` (the `include/bench.h` header only
+   defines the maximum/warmup/bucket constants), rerun `make bench`, and compare
    p50/p99 across runs. Explain why repeated p99 measurements vary more than
    p50 under emulation.
 2. Raise the PIT calibration window in `src/timer.c` from 50 ms and check

@@ -7,14 +7,14 @@ general-purpose kernel underneath it: the weights arrive as a GRUB module, the
 kernel casts them to `float` pointers, and inference starts within milliseconds
 of power-on.
 
-The kernel ships three mathematically equivalent forward passes — portable
-scalar, AVX2, and AVX2+FMA — and an **adaptive execution engine** that probes
-CPUID, enables the AVX state machine itself, times every eligible kernel at
-boot, gates every SIMD path against the scalar reference, and selects by
-measurement. The same engine is compiled as an ordinary Linux program, so the
-dispatch policy and the two environments can be compared with identical code,
-identical weights, and identical inputs. Those runs are compiled into a
-static measurement report in `dashboard/`.
+The kernel ships four forward passes — portable scalar, AVX2, AVX2+FMA, and
+an INT8 Q8_0 weight kernel (`q8`, portable C with per-32-block scales) — and an
+**adaptive execution engine** that probes CPUID, enables the AVX state machine
+itself, times every eligible kernel at boot, gates every non-scalar path against
+the scalar reference, and selects by measurement. The same engine is compiled as
+an ordinary Linux program, so the dispatch policy and the two environments can
+be compared with identical code, identical weights, and identical inputs. Those
+runs are compiled into a static measurement report in `dashboard/`.
 
 ## Why the dispatch is measured, not assumed
 
@@ -38,12 +38,12 @@ printed at boot and carried into the report.
 
 | Quantity | How it is obtained |
 | --- | --- |
-| Accuracy | The frozen `samples.bin` set is scored inside the kernel; the native run must score the same inputs and agree on every prediction. Trained MNIST data is optional; clean builds use labeled synthetic smoke fixtures |
+| Accuracy | The frozen `samples.bin` set is scored inside the kernel; the native run must score the same inputs and agree on every prediction. The checked-in artifacts are real trained MNIST (491/500 = 98.20%); a clean build with no artifacts regenerates labelled synthetic smoke fixtures. |
 | Per-pass latency | fenced `RDTSC` around every forward pass, converted to nanoseconds through a PIT channel-2 calibration (50 ms window) |
 | Tails | nearest-rank p50 / p90 / p99 over 10,000 individually timed passes |
 | Distribution | 16-bucket histogram emitted by the kernel itself |
 | Boot cost | cycles from kernel entry through completion of the first forward pass |
-| Dispatch evidence | per-kernel boot timing, CPUID snapshot, eligibility masks, and the scalar-reference correctness gate (`diff ≤ 500e-6`) for every candidate kernel |
+| Dispatch evidence | per-kernel boot timing, CPUID snapshot, eligibility masks, and the scalar-reference correctness gate (float kernels `diff ≤ 500e-6`; INT8 `q8` uses a dedicated `200000`-unit / 0.2-logit gate) for every candidate kernel |
 | Footprint | linked kernel image, weights, and sample module sizes; allocator capacity and host process RSS are reported separately |
 
 The kernel and the native binary both print a machine-readable
@@ -73,9 +73,13 @@ type `shutdown` to stop QEMU. The dashboard remains available separately at
 sudo apt install gcc binutils make grub-pc-bin grub-common xorriso \
     qemu-system-x86 python3
 make test       # native unit tests against the exported artifacts
+make smoke      # boot the OS in QEMU and exercise the shell deterministically
+make selftest   # test + smoke + bench — the full local gate
 make ai-os      # AI OS mode: boot the ring-0 runtime and use its serial shell
 make dashboard-mode # dashboard mode: capture, compare, and render the report
 make serve      # optional: http://localhost:8000 for the same dashboard
+make train      # (host PyTorch) train real MNIST artifacts → 98% sample accuracy
+make demo       # reset to explicitly labeled synthetic smoke fixtures
 make run        # interactive boot with serial on stdio
 ```
 
@@ -110,12 +114,43 @@ benchmark ISO remains dependency-free and preserves the MNIST regression
 workflow, while the LLM ISO requires the downloaded `stories260K` and
 tokenizer modules.
 
+### Optional host-side Qwen demo
+
+For a quick demonstration with a current small instruction-tuned model, the
+repository includes a local **Qwen2.5 0.5B Instruct** launcher. This is separate
+from the unikernel: Qwen runs in a local Ollama Docker container and does not
+boot in QEMU or execute in ring 0. It requires Docker Desktop with sufficient
+memory (about 1–2 GB) and internet access on the first run.
+
+```powershell
+.\scripts\qwen-demo.ps1 -Interactive  # download once, then chat locally
+```
+
+The first launch downloads the Ollama runtime and approximately 400 MB of model
+weights into the persistent `ai-os-ollama-models` Docker volume. Subsequent
+launches work offline. Prompts are sent only to `127.0.0.1:11434`.
+
+```powershell
+.\scripts\qwen-demo.ps1 -Prompt 'Explain unikernels in two sentences.'
+.\scripts\qwen-demo.ps1 -SetupOnly  # download without generating text
+.\scripts\qwen-demo.ps1 -Stop       # stop the demo container
+```
+
+This 0.5B model is intended for a lightweight demonstration, not for tasks that
+require strong reasoning or highly reliable factual answers.
+
 ### Demo and MNIST training
 
 A clean build works without PyTorch: missing model/sample artifacts are filled
 with deterministic, explicitly labeled synthetic smoke fixtures. Those fixtures
 exercise boot and inference plumbing and **must not be interpreted as MNIST
 accuracy**. `make demo` deliberately replaces the artifacts with these fixtures.
+The currently checked-in `dashboard/data/results.json` was captured from a real
+`make train` run: **491/500 (98.20%)** on the frozen sample set, 96.78% on the
+full MNIST test set (seed 7, 4 epochs).
+
+For the INT8 Q8_0 kernel, the security audit, and all measured results from the
+latest implementation pass, see `docs/Q8_AND_SECURITY.md` (PDF alongside).
 
 To produce real MNIST artifacts, train on a machine with PyTorch:
 
@@ -155,12 +190,13 @@ benchmark and is not a guarantee for future training runs.
 | `src/kernels_scalar.c` | Portable reference forward pass (the gate's ground truth) |
 | `src/kernels_avx2.c` | AVX2 forward pass, compiled with `-mavx2` |
 | `src/kernels_fma.c` | AVX2+FMA forward pass, compiled with `-mavx2 -mfma` |
+| `src/kernels_q8.c` | INT8 Q8_0 weight kernel (per-32-block scales), prediction-preserving, gated separately |
 | `src/cpuid.c` | Unikernel CPUID snapshot + AVX state enablement (CR4.OSXSAVE, XCR0) |
 | `src/host_caps.c` | Host-side CPUID snapshot for the native build |
 | `src/bench.c` | Timing loop, percentiles, histogram, result block with dispatch evidence |
 | `src/host_bench.c` | Native baseline: `--kernel` forcing, dispatch policy, CSV rows for factorial cells |
 | `tests/test_ai.c` | Host tests: validation, determinism, artifact sanity |
-| `tests/test_dispatch.c` | Host tests: every eligible kernel agrees with the scalar reference |
+| `tests/test_dispatch.c` | Host tests: every eligible kernel agrees with the scalar reference (Q8 uses a dedicated quantization gate) |
 | `tools/train_mnist.py` | PyTorch training and artifact export |
 | `tools/generate_demo_model.py`, `tools/generate_demo_samples.py` | Deterministic fixtures for smoke builds without training dependencies |
 | `tools/run_qemu.py` | QEMU launcher: exit-status translation, timeout, transcript validation, extra QEMU args |
@@ -198,15 +234,15 @@ Two limits matter when reading the report:
 1. **The guest CPU is emulated.** QEMU runs the kernel under TCG, while the
    native baseline runs on silicon. The per-pass latency difference therefore
    describes these two environments; it is not a scheduler speedup claim.
-2. **One workload, three kernels.** One model shape, one sample set, float32
-   math across scalar/AVX2/FMA code paths. No quantisation or batching. The
-   methodology is the transferable result.
+2. **One workload, four kernels.** One model shape, one sample set; scalar/AVX2/FMA
+   use float32 math, while `q8` is an INT8 Q8_0 weight kernel with float
+   activations. No batching. The methodology is the transferable result.
 
 ## The factorial experiment
 
 `make dispatch-csv` produces the Linux-side cells of the AEGIS-X factorial
 design: it runs the native binary with each kernel forced (E1 scalar, E2
-AVX2/FMA), appending one CSV row per cell to `build/dispatch.csv`. The
+AVX2/FMA, E3 INT8 `q8`), appending one CSV row per cell to `build/dispatch.csv`. The
 unikernel covers E4/E5 automatically, because the same dispatch policy runs
 in-kernel and reports its measurements in the boot transcript. Comparing the
 cells separates the environment effect from the kernel effect — the question

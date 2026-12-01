@@ -1,5 +1,12 @@
 # Copilot instructions for OS_ONE_NEW_OS
 
+> **Current status (2026-11-30):** there are now **four** kernel translation
+> units — `src/kernels_scalar.c`, `src/kernels_avx2.c`, `src/kernels_fma.c`, and
+> `src/kernels_q8.c` (INT8 Q8_0 weights, dedicated gate 200000, cached
+> quantisation). `dispatch-csv` produces four host cells including `q8`, and
+> the checked-in artifacts are real MNIST (491/500 = 98.20%). The notes below
+> listing only three kernels are historical. See `docs/Q8_AND_SECURITY.md`.
+
 ## Project shape
 
 This repository builds a freestanding x86-64 bare-metal AI unikernel. GRUB

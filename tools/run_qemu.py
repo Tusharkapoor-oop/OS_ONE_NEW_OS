@@ -9,6 +9,7 @@ of letting a silent failure pass as a finished measurement.
 """
 
 import argparse
+import shlex
 import subprocess
 import sys
 import time
@@ -38,13 +39,21 @@ def main() -> int:
                         help="capture the transcript here (implies --serial file)")
     parser.add_argument("--expect-benchmark", action="store_true",
                         help="fail unless the transcript contains a result block")
+    parser.add_argument("--display", default="none",
+                        help="QEMU -display mode; 'none' is headless (default), "
+                             "use 'sdl' / 'gtk' / 'cocoa' for a window, or "
+                             "'default' to let QEMU pick its native display")
     parser.add_argument("--memory", default="256M")
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--qemu-args", default=None,
                         help="extra QEMU machine/CPU arguments passed "
-                             "verbatim, e.g. '-cpu max' (split on spaces; "
-                             "quote values that contain spaces)")
+                             "verbatim, e.g. '-cpu max' (uses shell-style "
+                             "quoting for values that contain spaces)")
     args = parser.parse_args()
+
+    if args.timeout <= 0:
+        print("error: --timeout must be positive", file=sys.stderr)
+        return 1
 
     if not args.iso.exists():
         print(f"error: ISO not found: {args.iso}", file=sys.stderr)
@@ -57,12 +66,17 @@ def main() -> int:
         args.qemu,
         "-m", args.memory,
         "-cdrom", str(args.iso),
-        "-display", "none",
         "-no-reboot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ]
+    if args.display:
+        command += ["-display", args.display]
     if args.qemu_args:
-        command += args.qemu_args.split()
+        try:
+            command += shlex.split(args.qemu_args)
+        except ValueError as exc:
+            print(f"error: malformed --qemu-args: {exc}", file=sys.stderr)
+            return 1
     if mode == "stdio":
         command += ["-serial", "stdio"]
     else:
@@ -71,8 +85,11 @@ def main() -> int:
         command += ["-serial", f"file:{serial_path}"]
 
     started = time.time()
+    capture = mode == "stdio" and args.expect_benchmark
     try:
-        completed = subprocess.run(command, timeout=args.timeout)
+        completed = subprocess.run(command, timeout=args.timeout,
+                                   stdout=subprocess.PIPE if capture else None,
+                                   stderr=subprocess.STDOUT if capture else None)
     except FileNotFoundError:
         print(f"error: {args.qemu} is not installed or not on PATH",
               file=sys.stderr)
@@ -96,6 +113,20 @@ def main() -> int:
         print(f"error: QEMU exited with status {status}", file=sys.stderr)
         print(tail(serial_path), file=sys.stderr)
         return 1
+
+    if capture:
+        # In stdio mode the transcript was captured in memory; validate it.
+        text = completed.stdout.decode("utf-8", errors="replace")
+        if "@@BENCH_BEGIN" not in text or "@@BENCH_END" not in text:
+            print("error: the stdio transcript has no benchmark block; the "
+                  "kernel did not reach the end of the measurement",
+                  file=sys.stderr)
+            print("\n".join(text.splitlines()[-12:]), file=sys.stderr)
+            return 1
+        lines = len(text.splitlines())
+        print(f"QEMU finished in {elapsed:.1f} s (kernel signalled completion); "
+              f"stdio transcript has {lines} lines, benchmark block present")
+        return 0
 
     if mode == "stdio":
         return 0

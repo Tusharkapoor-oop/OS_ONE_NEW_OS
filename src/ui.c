@@ -37,7 +37,7 @@ static int shift_down;
 
 static const uint8_t ui_banner[] =
     "============================================================\n"
-    " AI OS - TinyStories local inference\n"
+    " AI OS - local model inference\n"
     " Commands: help status ask TEXT clear shutdown\n"
     " Type text and press ENTER to ask the local AI.\n"
     " ESC exits QEMU.\n"
@@ -364,10 +364,17 @@ static void ui_show_status(ui_console_t *console,
     static const uint8_t status[] =
         "\nSTATUS\n"
         " mode       VGA keyboard console\n"
-        " model      local TinyStories\n"
-        " inference  ready\n";
+        " model      ";
+    static const uint8_t ready[] = "\n inference  ready\n";
+    const char *name = llm_runtime_name(runtime);
+    size_t index = 0u;
 
     ui_write(console, status, sizeof(status) - 1u);
+    while (name[index] != '\0') {
+        ++index;
+    }
+    ui_write(console, (const uint8_t *)name, index);
+    ui_write(console, ready, sizeof(ready) - 1u);
     if (runtime != 0) {
         static const uint8_t metrics[] = " generations completed; cycles: ";
         char digits[24];

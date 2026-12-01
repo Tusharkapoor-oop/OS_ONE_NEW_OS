@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef struct {
     uint32_t magic;
@@ -102,11 +103,16 @@ int main(void)
     tokenizer->vocab_size = 2u;
     tokenizer->max_token_length = 1u;
     tokenizer->records_bytes = 18u;
-    *(float *)(void *)records = 0.0f;
-    *(uint32_t *)(void *)(records + 4u) = 1u;
-    records[8] = 'a';
-    *(float *)(void *)(records + 9u) = 0.0f;
-    *(uint32_t *)(void *)(records + 13u) = 1u;
+    {
+        const float score = 0.0f;
+        const uint32_t length = 1u;
+
+        memcpy(records, &score, sizeof(score));
+        memcpy(records + 4u, &length, sizeof(length));
+        records[8] = 'a';
+        memcpy(records + 9u, &score, sizeof(score));
+        memcpy(records + 13u, &length, sizeof(length));
+    }
     records[17] = 'b';
     tokenizer->checksum = 2166136261u;
     for (uint32_t index = 0; index < 18u; ++index) {
@@ -126,6 +132,27 @@ int main(void)
     assert(metrics.prompt_tokens == 1u);
     assert(metrics.generated_tokens == 2u);
     assert(metrics.arena_used > 0u);
+    assert(runtime.matvec_kernel == LLM_MATVEC_SCALAR);
+    assert(llm_set_matvec_kernel(0, LLM_MATVEC_SCALAR) == LLM_ERR_ARGUMENT);
+    assert(llm_set_matvec_kernel(&runtime, (llm_matvec_kernel_t)99) ==
+           LLM_ERR_ARGUMENT);
+    assert(llm_set_matvec_kernel(&runtime, LLM_MATVEC_AVX2_FMA) == LLM_OK);
+    assert(llm_matvec_kernel_name(LLM_MATVEC_AVX2_FMA)[0] == 'a');
+    received = 0u;
+    assert(llm_generate(&runtime, "a", 1u, 2u, receive_token, &received) ==
+           LLM_OK);
+    assert(received == 2u);
+    assert(llm_set_matvec_kernel(&runtime, LLM_MATVEC_SCALAR) == LLM_OK);
+
+    received = 0u;
+    status = llm_generate(&runtime, "aaaaaaaaa", 9u, 2u,
+                          receive_token, &received);
+    assert(status == LLM_ERR_CONTEXT_LIMIT);
+    assert(received == 0u);
+    status = llm_generate(&runtime, "aaaaaa", 6u, 2u,
+                          receive_token, &received);
+    assert(status == LLM_OK);
+    assert(received == 2u);
     puts("LLM runtime tests passed.");
     return 0;
 }

@@ -50,7 +50,8 @@ static void *read_all(const char *path, size_t *size_out)
 
 static int check_kernel(const char *name, ai_kernel_id_t kernel,
                         const ai_model_t *model, const ai_sample_t *samples,
-                        uint32_t count, uint32_t *worst_diff)
+                        uint32_t count, uint32_t diff_limit,
+                        uint32_t *worst_diff)
 {
     float reference[AI_OUTPUTS];
     float candidate[AI_OUTPUTS];
@@ -73,8 +74,8 @@ static int check_kernel(const char *name, ai_kernel_id_t kernel,
         }
     }
     printf("  %-8s worst diff %8u / %u  argmax mismatches %u / %u\n",
-           name, *worst_diff, AI_KERNEL_GATE_DIFF, mismatches, count);
-    return mismatches == 0 && *worst_diff <= AI_KERNEL_GATE_DIFF;
+           name, *worst_diff, diff_limit, mismatches, count);
+    return mismatches == 0 && *worst_diff <= diff_limit;
 }
 
 int main(int argc, char **argv)
@@ -112,13 +113,13 @@ int main(int argc, char **argv)
            caps.has_avx, caps.has_avx2, caps.has_fma, caps.avx_state_ready);
 
     if (!check_kernel("scalar", AI_KERNEL_SCALAR, model, samples,
-                      sample_count, &worst)) {
+                      sample_count, AI_KERNEL_GATE_DIFF, &worst)) {
         ++failures;   /* scalar must self-agree exactly (diff 0) */
     }
 
     if (ai_kernel_eligible(AI_KERNEL_AVX2, &caps)) {
         if (!check_kernel("avx2", AI_KERNEL_AVX2, model, samples,
-                          sample_count, &worst)) {
+                          sample_count, AI_KERNEL_GATE_DIFF, &worst)) {
             ++failures;
         }
     } else {
@@ -126,11 +127,20 @@ int main(int argc, char **argv)
     }
     if (ai_kernel_eligible(AI_KERNEL_FMA, &caps)) {
         if (!check_kernel("fma", AI_KERNEL_FMA, model, samples,
-                          sample_count, &worst)) {
+                          sample_count, AI_KERNEL_GATE_DIFF, &worst)) {
             ++failures;
         }
     } else {
         printf("  fma      SKIP (not eligible on this CPU)\n");
+    }
+
+    /* Q8 is always eligible. It uses a dedicated, measured gate because
+     * weight quantisation is inherently lossier than float32 reordering.
+     * Measured on the trained model: 0/500 argmax mismatches, worst diff
+     * 69,403 (gate 200,000). */
+    if (!check_kernel("q8", AI_KERNEL_Q8, model, samples,
+                      sample_count, AI_KERNEL_Q8_GATE_DIFF, &worst)) {
+        ++failures;
     }
 
     free(model);
