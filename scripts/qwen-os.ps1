@@ -70,7 +70,10 @@ if ($null -eq $hostQemu) {
         -display none -vga none -no-reboot -serial stdio `
         -device isa-debug-exit,iobase=0xf4,iosize=0x04
     if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
-        throw 'Qwen AI OS QEMU run failed.'
+        if ($Tcg) {
+            throw 'Qwen AI OS QEMU run failed.'
+        }
+        throw 'Qwen AI OS QEMU run failed. If WHPX is unavailable, retry with -Tcg.'
     }
     return
 }
